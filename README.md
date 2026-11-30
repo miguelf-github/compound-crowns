@@ -18,7 +18,7 @@ It aims for steadily rising income, not market-beating returns. Expect it to lag
 | Money | Simulated ($100k paper account) | Real |
 | Who places orders | The bot, through Alpaca's API | You, or an AI agent you connect to Robinhood and approve |
 | What the bot produces | Orders placed + monthly report | Monthly report + an order ticket (`data/orders/robinhood_ticket_<date>.csv`) |
-| Dividends | Simulated by the bot's dividend ledger (Alpaca paper pays none) | Real; keep DRIP **off** in the Robinhood app |
+| Dividends | Paid as cash by Alpaca paper; the bot reinvests them monthly | Real; keep DRIP **off** in the Robinhood app |
 | Set in `.env` | `BROKER=alpaca` | `BROKER=robinhood` |
 
 Robinhood has no official stock-trading API for scripts, so in Robinhood mode the bot plans and writes the ticket, and the orders are placed through the Robinhood app or Robinhood's Agentic Trading connection for AI agents. Both modes use Alpaca's free market data, so a free Alpaca paper account is needed either way.
@@ -76,7 +76,7 @@ When a sell rule flags a holding, it appears under **Decisions needed** in the m
 
 ### Dividend ledger (Alpaca paper)
 
-Alpaca paper accounts don't pay dividends. Each run rebuilds a ledger from Alpaca's dividend history and the account's own fills (shares held before each ex-date × dividend per share). A $5,000 cash reserve is released as dividends are credited, so reinvested dividend money really exists in the account. Performance is reported as live-equivalent equity, and the SPY and NOBL benchmarks include their dividends.
+Alpaca paper accounts credit real cash dividends. Each run reads the dividends Alpaca paid and estimates the upcoming ones from Alpaca's dividend history and the account's own fills (shares held before each ex-date × dividend per share). A dividend more than five days past its pay date that Alpaca hasn't paid is listed as a data flag. A $5,000 cash reserve stays parked for good: it is never invested and is left out of performance, which is reported as equity minus the reserve. The SPY and NOBL benchmarks include their dividends.
 
 ## Sectors
 
