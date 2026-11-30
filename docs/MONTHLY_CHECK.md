@@ -10,7 +10,7 @@ Each run writes `data/reports/run_<date>_dryrun.md` and prints the same report:
 2. **Dividend check:** dividends received since the last run (by stock, with the total) and dividends declared but not yet paid. There is no DRIP: dividends are pooled with cash and sent to the most underweight sector first.
 3. **Sector weights:** each sector's weight vs. its target, most underweight first.
 4. **Orders planned and skipped:** each buy or sell with quantity, limit price, value and reason, plus what was skipped and why.
-5. **Decisions needed:** holdings a sell rule flagged (dividend cut or suspension, freeze, corporate event). They get no new money until you choose `--approve-sell SYM` (sell and rotate) or `--keep SYM` (keep it Dethroned and appoint a Regent).
+5. **Decisions needed:** holdings a sell rule flagged (dividend cut or suspension, freeze, corporate event). They get no new money until you choose `--approve-sell SYM` (sell and rotate) or `--keep SYM` (keep it Dethroned and appoint a Regent). Shares received in a spin-off are listed here too: `--approve-sell SYM` sells them, `--keep SYM` keeps them with no new money.
 6. **Dethroned holdings and Court Picks**, when you have any.
 7. **Alerts:** overweight positions (flagged, never trimmed) and data flags, such as a dividend Alpaca hasn't paid.
 8. **Performance:** return vs. SPY and NOBL, including dividends (Alpaca: equity minus the parked $5,000 reserve).

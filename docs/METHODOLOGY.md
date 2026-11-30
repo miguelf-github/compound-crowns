@@ -118,6 +118,10 @@ Check every holding every run:
 3. **Corporate event:** acquired, delisted, or converted into a non-eligible structure → sell 100%, or let a cash acquisition settle.
 4. ~~Hard-cap trim~~ — off by default (see Step 5.7).
 
+**Spin-offs.** When a holding spins off a company, its own dividend usually shrinks because the payout is now split between two companies. For spin-offs in the last 15 months, the cut check (rule 1) uses the dividend per *original* share: the parent's dividend plus the spun-off company's dividend times the shares received per parent share. If the new company hasn't declared a dividend yet, the check waits up to 6 months after the spin-off (reported as an alert) before calling a lower combined dividend a cut. An announced spin-off that hasn't happened yet is reported as an alert. Shares of the new company are never sold automatically: they're listed under "Decisions needed", where the user sells them (`--approve-sell SYM`) or keeps them with no new money (`--keep SYM`; no Regent, since they don't hold a slot).
+
+**Non-US dividends.** Alpaca reports some non-US companies' dividends after foreign withholding tax, and the withholding rate in its data can change between quarters. For those dividends, a drop of less than 20% is listed as a data flag to verify against the company's declared dividend instead of a sell decision.
+
 Do **not** sell for price drops, Crown-score drops, bad news, or "valuation." Price drops mean the overlay buys more.
 
 **Replacement:** a sold slot is filled by the highest-ranked unheld stock in the **same sector** from the most recent screen. If none exists, use the highest-ranked unheld stock overall, respecting `MAX_PER_SECTOR`. The new name starts at 0 and builds via the normal DCA engine.

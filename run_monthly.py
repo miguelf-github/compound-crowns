@@ -37,7 +37,8 @@ from zoneinfo import ZoneInfo
 import requests
 from dotenv import load_dotenv
 
-from compute_crown_scores import MAX_PER_SECTOR, TARGET_POSITIONS, dividend_flags, sectors_to_hold, select_portfolio
+from compute_crown_scores import (FREEZE_MONTHS, MAX_PER_SECTOR, TARGET_POSITIONS, dividend_flags, sectors_to_hold,
+                                  select_portfolio)
 
 ROOT = Path(__file__).parent
 CSCORES = ROOT / "data" / "crown_scores.csv"
@@ -85,6 +86,16 @@ MAX_SPEND_PCT_PER_RUN = 0.40    # emergency stop: refuse --execute if buys excee
 CSCORES_MAX_AGE_DAYS = 45       # warn when the screen is older than this
 LIMIT_OFFSET = 0.001            # buy at ask + 0.10%, sell at bid - 0.10%
 ORDER_PREFIX = "crown"
+# Spin-offs: when a holding spins off a company, its own dividend usually shrinks because the payout is now
+# split between two companies. The cut check uses the dividend per ORIGINAL share: the parent's dividend plus
+# the spun-off company's dividend times the shares received. If the new company hasn't declared a dividend
+# yet, the check waits up to SPIN_WAIT_MONTHS before calling it a cut. The new company's shares are never
+# sold automatically: they're listed under Decisions needed (sell, or keep them with no new money).
+SPIN_WAIT_MONTHS = 6
+# Alpaca reports some non-US companies' dividends after foreign withholding tax, and the withholding rate in its
+# data can change (15% one quarter, 25% the next), which looks like a cut. For those dividends, a drop smaller than
+# this share is listed as a data flag to verify instead of a sell decision.
+FOREIGN_CUT_TOLERANCE = 0.80
 
 
 # ---------- Alpaca ----------
@@ -171,7 +182,7 @@ class Alpaca:
 
     def corporate_actions(self, symbols, start, end):
         return self.paged(f"{DATA}/v1/corporate-actions", "corporate_actions", symbols=",".join(symbols),
-                          types="cash_dividend,forward_split,reverse_split",
+                          types="cash_dividend,forward_split,reverse_split,spin_off",
                           start=start.isoformat(), end=end.isoformat(), limit=1000)
 
     def portfolio_history(self):
@@ -242,10 +253,64 @@ def dividend_events(ca, today):
         out.setdefault(our_sym(d["symbol"]), []).append({
             "ex_date": ex, "pay_date": date.fromisoformat(d.get("payable_date") or d["ex_date"]),
             "rate": d["rate"], "rate_today_shares": d["rate"] * factor, "special": bool(d.get("special")),
+            "foreign": bool(d.get("foreign")),
         })
     for v in out.values():
         v.sort(key=lambda e: e["ex_date"], reverse=True)
     return out, splits
+
+
+def spin_offs(ca):
+    """{parent symbol: [spin-off, ...]} from Alpaca corporate actions (our ticker format)."""
+    out = {}
+    for s in ca.get("spin_offs", []):
+        if s.get("source_symbol") and s.get("new_symbol") and s.get("ex_date"):
+            out.setdefault(our_sym(s["source_symbol"]), []).append(s)
+    return out
+
+
+def regular_history(events, sym, today):
+    """Newest-first [(ex_date, rate per today's share)] of regular (non-special) dividends already ex."""
+    return [(e["ex_date"], e["rate_today_shares"]) for e in events.get(sym, [])
+            if not e["special"] and e["ex_date"] <= today]
+
+
+def spin_adjusted(sym, events, spins, today):
+    """(history, verdict) for a holding. history is its regular dividend per ORIGINAL share, newest first: after
+    each spin-off, the spun-off company's dividend times the shares received per parent share is added. verdict is
+    None, ("wait", text) while the new company hasn't declared a dividend, or ("cut", text) when the dividend per
+    original share fell after a spin-off in the last FREEZE_MONTHS."""
+    hist, verdict = regular_history(events, sym, today), None
+    for sp in sorted(spins.get(sym, []), key=lambda s: s["ex_date"]):
+        ex = date.fromisoformat(sp["ex_date"])
+        # Only recent spin-offs: an old one (and its later dividend changes) has nothing to say about today's cut.
+        if ex > today or (today - ex).days / 30.44 > FREEZE_MONTHS:
+            continue
+        child = our_sym(sp["new_symbol"])
+        ratio = float(sp.get("new_rate") or 0) / float(sp.get("source_rate") or 1)
+        child_hist = regular_history(events, child, today)
+
+        def child_rate(d):
+            # the new company's latest dividend on or before the parent's ex-date, else its first one if that came
+            # within a quarter after it (the two companies may pay in different months)
+            r = next((r for cd, r in child_hist if cd <= d), None)
+            if r is None:
+                r = next((r for cd, r in reversed(child_hist) if cd <= d + timedelta(days=92)), None)
+            return (r or 0.0) * ratio
+
+        hist = [(d, r + child_rate(d)) if d >= ex else (d, r) for d, r in hist]
+        before = next((r for d, r in hist if d < ex), None)
+        after = next((r for d, r in hist if d >= ex), None)
+        months = (today - ex).days / 30.44
+        if before and after is not None and after < before * 0.98:
+            text = (f"spun off {child} on {ex} ({ratio:g} {child} per share); dividend per original share "
+                    f"{before:.4f} before, {after:.4f} after (including {child})")
+            if not child_hist and months < SPIN_WAIT_MONTHS:
+                until = ex + timedelta(days=round(SPIN_WAIT_MONTHS * 30.44))
+                verdict = ("wait", f"{text}. {child} hasn't declared a dividend yet, so the cut check waits until {until}.")
+            else:
+                verdict = ("cut", f"dividend cut after a spin-off: {text}")
+    return hist, verdict
 
 
 def shares_before(fills, symbol, ex_date, splits):
@@ -482,9 +547,17 @@ def main():
         cl = {our_sym(k): v for k, v in api.monthly_closes([alpaca_sym(s) for s in syms],
                                                            today - timedelta(days=5 * 365 + 62)).items()}
         qu = {our_sym(k): v for k, v in api.quotes([alpaca_sym(s) for s in syms]).items()}
-        return ev, sp, cl, qu
+        return ev, sp, cl, qu, spin_offs(ca)
 
-    events, splits, closes, quotes = market_data(universe_syms + list(BENCHMARKS))
+    events, splits, closes, quotes, spins = market_data(universe_syms + list(BENCHMARKS))
+    # Spun-off companies' dividends count toward the parent's dividend per original share, so fetch them too.
+    spin_children = sorted({our_sym(s["new_symbol"]) for v in spins.values() for s in v} - set(universe_syms))
+    if spin_children:
+        events.update(market_data(spin_children)[0])
+    spun_from = {our_sym(s["new_symbol"]): (parent, s["ex_date"]) for parent, v in spins.items() for s in v
+                 if date.fromisoformat(s["ex_date"]) <= today and s["ex_date"] >= (state or {}).get("bench_start", {}).get(
+                     "date", "0000")}  # only spin-offs while the bot held shares can put new shares in the account
+    kept_spins = set((state or {}).get("spinoffs_kept", []))
 
     if robinhood:
         # Real account: dividends arrive as real cash (keep DRIP off in Robinhood). The ledger here is only an
@@ -527,18 +600,55 @@ def main():
 
     # --- Step 6: sell rules ---
     sells, decisions, paused, keeps = [], [], set(), []
+    spin_decisions = set()  # decisions about shares received in a spin-off (no slot, so no Regent)
     selected_syms = {s["symbol"] for s in selected}
     pick_set = {p["symbol"] for p in court_picks}
     dethroned_syms = {d["symbol"] for d in dethroned}
+    for parent in sorted(held_syms):  # announced spin-offs that haven't happened yet
+        for s in spins.get(parent, []):
+            if date.fromisoformat(s["ex_date"]) > today:
+                alerts.append(f"{parent} will spin off {our_sym(s['new_symbol'])} (ex-date {s['ex_date']}, "
+                              f"{float(s.get('new_rate') or 0) / float(s.get('source_rate') or 1):g} per share). "
+                              f"Nothing to do yet: the dividend check will count both companies, and the new "
+                              f"shares will be listed for your decision.")
     for sym in sorted(held_syms):
         pos = positions[alpaca_sym(sym)]
         qty, mv = float(pos["qty"]), float(pos["market_value"])
-        regular = [(e["ex_date"], e["rate_today_shares"]) for e in events.get(sym, [])
-                   if not e["special"] and e["ex_date"] <= today]
+        regular, spin_verdict = spin_adjusted(sym, events, spins, today)
         _, flags = dividend_flags(regular, today)
+        if spin_verdict and spin_verdict[0] == "wait":
+            flags = [f for f in flags if not f.startswith("possible CUT")]
+            alerts.append(f"{sym}: {spin_verdict[1]}")
+        latest = next((e for e in events.get(sym, []) if not e["special"] and e["ex_date"] <= today), None)
+        cut_flags = [f for f in flags if f.startswith("possible CUT")]
+        if (cut_flags and latest and latest["foreign"] and len(regular) >= 2
+                and regular[0][1] >= regular[1][1] * FOREIGN_CUT_TOLERANCE):
+            flags = [f for f in flags if not f.startswith("possible CUT")]
+            data_flags.append(f"{sym}: {cut_flags[0]}. Alpaca reports this non-US dividend after withholding tax, "
+                              f"and a drop this small can be a withholding change, so it isn't treated as a cut. "
+                              f"Check the company's declared dividend.")
         asset = api.asset(sym)
         reason = None
-        if any(f.startswith("possible CUT") for f in flags):
+        if sym in spun_from and sym not in selected_syms | pick_set | dethroned_syms:
+            parent, ex = spun_from[sym]
+            if sym in kept_spins:
+                continue  # kept by the user earlier: held, no new money
+            if sym in approve_sell:
+                sells.append({"symbol": sym, "qty": qty, "value": mv, "full": True,
+                              "reason": f"approved sale of shares received in the {parent} spin-off"})
+                alerts.append(f"SELL {sym} (approved): shares received in the {parent} spin-off")
+            elif sym in keep:
+                kept_spins.add(sym)
+                notes.append(f"{sym} (from the {parent} spin-off) is kept: held, no new money")
+            else:
+                decisions.append((sym, f"shares received in the {parent} spin-off on {ex}; {sym} isn't one of "
+                                       f"the bot's picks"))
+                spin_decisions.add(sym)
+                paused.add(sym)
+            continue
+        if spin_verdict and spin_verdict[0] == "cut":
+            reason = spin_verdict[1]
+        elif any(f.startswith("possible CUT") for f in flags):
             reason = "dividend cut or suspension: " + "; ".join(flags)
         elif any(f.startswith("possible FREEZE") for f in flags):
             reason = "dividend freeze: " + "; ".join(flags)
@@ -611,7 +721,7 @@ def main():
     # Replacements and Regents chosen above need market data too.
     new_syms = sorted({s["symbol"] for s in selected} - set(universe_syms))
     if new_syms:
-        ev, sp, cl, qu = market_data(new_syms)
+        ev, sp, cl, qu, _ = market_data(new_syms)
         events.update(ev)
         splits += sp
         closes.update(cl)
@@ -849,6 +959,11 @@ def main():
     lines += ["", "ORDERS SKIPPED:"] + ([f"- {s}: {r}" for s, r in skipped] or ["- none"])
     lines += ["", "DECISIONS NEEDED (a sell rule flagged these; they get no new money until you decide):"]
     for sym, reason in decisions:
+        if sym in spin_decisions:
+            lines += [f"- {sym}: {reason}",
+                      f"  sell the spun-off shares: uv run run_monthly.py --execute --approve-sell {sym}",
+                      f"  keep them, with no new money: uv run run_monthly.py --execute --keep {sym}"]
+            continue
         lines += [f"- {sym}: {reason}",
                   f"  sell and rotate: uv run run_monthly.py --execute --approve-sell {sym}",
                   f"  keep it paused and appoint a Regent: uv run run_monthly.py --execute --keep {sym}"]
@@ -863,7 +978,7 @@ def main():
     if court_picks:
         lines += ["", f"COURT PICKS ({len(court_picks)} of {MAX_COURT_PICKS} extra slots, from court_picks.txt): "
                   + ", ".join(p["symbol"] for p in court_picks)]
-    lines += ["", "ALERTS (sell rules, overweights):"] + ([f"- {a}" for a in alerts] or ["- none"])
+    lines += ["", "ALERTS (sell rules, overweights, spin-offs):"] + ([f"- {a}" for a in alerts] or ["- none"])
     lines += ["", "DATA FLAGS:"] + ([f"- {d}" for d in data_flags] or ["- none"])
     if notes:
         lines += ["", "NOTES:"] + [f"- {n}" for n in notes]
@@ -908,6 +1023,7 @@ def main():
             "bench_start": bench_start,
             "sold_log": sold_log,
             "dethroned": dethroned,
+            "spinoffs_kept": sorted(kept_spins),
             "court_picks": court_picks,
             "dividend_reserve": reserve,
             "dividend_ledger": ledger,
