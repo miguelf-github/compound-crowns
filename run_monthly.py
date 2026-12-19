@@ -17,11 +17,12 @@ Both use Alpaca's free market data for prices and dividend history.
 Inputs:  data/crown_scores.csv (from compute_crown_scores.py) and the broker's state file (created on the first --execute).
 Outputs: data/reports/run_<date>.md, data/orders/ (robinhood), and on --execute an updated state file.
 
-Dividends: Alpaca paper accounts credit real cash dividends (account activity type DIV). Each run reads
-those payments, and estimates upcoming ones from Alpaca's dividend history and the account's own fills
-(shares held before each ex-date x dividend per share). Dividend cash is pooled with other cash and
-invested in the most underweight sectors. DIVIDEND_RESERVE is paper cash parked for good: never invested
-and left out of performance (equity - reserve), which keeps the track record comparable to its start.
+Dividends: Alpaca's docs say paper accounts don't simulate dividends, but an occasional one is credited
+(account activity type DIV). Each run reads the payments made, and estimates the rest from Alpaca's dividend history and the
+account's own fills (shares held before each ex-date x dividend per share). A dividend past its pay date that
+Alpaca hasn't paid is covered from DIVIDEND_RESERVE, paper cash parked for this, so it can be invested and
+counts in performance. Once Alpaca pays it, the cover ends, so it is never counted twice. The rest of the
+reserve is never invested and is left out of performance (equity - reserve + covered dividends).
 """
 import argparse
 import csv
@@ -63,7 +64,7 @@ MAX_ORDERS_PER_RUN = 35
 MIN_ORDER_USD = 25
 BENCHMARKS = ("SPY", "NOBL")
 # ---- additions agreed after the methodology review ----
-DIVIDEND_RESERVE = 5_000.0      # paper cash parked for good: never invested, left out of performance
+DIVIDEND_RESERVE = 5_000.0      # parked paper cash: only covers dividends Alpaca hasn't paid on time
 # No DRIP: dividends are never reinvested automatically into the stock that paid them (keep any broker DRIP
 # off too). Each run reports the dividends received since the last run, and the buy engine deploys them,
 # with any other spendable cash, into the most underweight sectors first.
@@ -350,8 +351,11 @@ def apply_paid(ledger, paid, today):
     rows = [dict(x, status="pending") for x in ledger]
     for p in paid:
         sym, day, amount = our_sym(p["symbol"]), date.fromisoformat(p["date"][:10]), float(p["net_amount"])
-        match = next((x for x in rows if x["symbol"] == sym and x["status"] == "pending"
-                      and abs((date.fromisoformat(x["pay_date"]) - day).days) <= 7), None)
+        # Alpaca can pay weeks late, so take the unpaid dividend with the closest pay date, at most 7 days ahead.
+        # A late payment left unmatched would be counted twice: once as paid and once as covered.
+        match = min((x for x in rows if x["symbol"] == sym and x["status"] == "pending"
+                     and (date.fromisoformat(x["pay_date"]) - day).days <= 7),
+                    key=lambda x: abs((date.fromisoformat(x["pay_date"]) - day).days), default=None)
         if match:
             match.update(amount=round(amount, 2), status="credited", paid_date=day.isoformat())
         else:
@@ -363,6 +367,13 @@ def apply_paid(ledger, paid, today):
         if x["status"] == "pending" and date.fromisoformat(x["pay_date"]) <= today:
             x["status"] = "due"
     return sorted(rows, key=lambda x: (x["pay_date"], x["symbol"]))
+
+
+def uncredited_on(ledger, day):
+    """Dividends past their pay date on `day` that Alpaca had not paid by then (dollars)."""
+    d = day.isoformat()
+    return sum(x["amount"] for x in ledger if x["pay_date"] <= d
+               and (x["status"] == "due" or (x["status"] == "credited" and x.get("paid_date", x["pay_date"]) > d)))
 
 
 def ttm_dps(evs, as_of):
@@ -578,7 +589,7 @@ def main():
                      "Robinhood's history. Keep dividend reinvestment (DRIP) off in the Robinhood app.")
         credited = sum(x["amount"] for x in ledger if x["status"] == "credited")
         pending = sum(x["amount"] for x in ledger if x["status"] == "pending")
-        reserve = reserve_left = 0.0
+        reserve = covered = 0.0
         syn_equity = equity
         spendable = max(0.0, cash - CASH_BUFFER * syn_equity)
     else:
@@ -588,15 +599,16 @@ def main():
         first_fill = min((f["date"] for f in fills), default=today)
         ledger = apply_paid(estimated, api.dividends_paid(first_fill - timedelta(days=1)), today)
         credited = sum(x["amount"] for x in ledger if x["status"] == "credited")
-        pending = sum(x["amount"] for x in ledger if x["status"] in ("pending", "due"))
-        for x in ledger:
-            if x["status"] == "due" and (today - date.fromisoformat(x["pay_date"])).days > 5:
-                data_flags.append(f"{x['symbol']} dividend (about ${x['amount']:,.2f}, pay date {x['pay_date']}) "
-                                  f"hasn't been credited by Alpaca yet")
-        # The reserve stays parked: equity already includes the dividend cash, so nothing is released.
-        reserve = reserve_left = state.get("dividend_reserve", DIVIDEND_RESERVE) if state else DIVIDEND_RESERVE
-        syn_equity = equity - reserve
-        spendable = max(0.0, cash - reserve - CASH_BUFFER * syn_equity)
+        pending = sum(x["amount"] for x in ledger if x["status"] == "pending")
+        # Overdue dividends are covered from the parked reserve until Alpaca pays them. A payment raises cash and
+        # ends the cover by the same amount, so nothing is counted twice.
+        covered = uncredited_on(ledger, today)
+        reserve = state.get("dividend_reserve", DIVIDEND_RESERVE) if state else DIVIDEND_RESERVE
+        if covered > reserve:
+            alerts.append(f"Unpaid dividends (${covered:,.2f}) exceed the ${reserve:,.2f} reserve; the excess counts "
+                          f"in performance but can't be invested.")
+        syn_equity = equity - reserve + covered
+        spendable = max(0.0, cash - max(0.0, reserve - covered) - CASH_BUFFER * syn_equity)
 
     # --- Step 6: sell rules ---
     sells, decisions, paused, keeps = [], [], set(), []
@@ -889,10 +901,11 @@ def main():
     for ts, eq in zip(hist.get("timestamp") or [], hist.get("equity") or []):
         if eq is None or datetime.fromtimestamp(ts, timezone.utc).date() < date.fromisoformat(bench_start["date"]):
             continue
-        syn = eq - reserve  # equity history already includes the dividend cash Alpaca paid
+        # equity history includes the dividends Alpaca had paid by that day; add the overdue ones
+        syn = eq - reserve + uncredited_on(ledger, datetime.fromtimestamp(ts, timezone.utc).date())
         peak = max(peak or syn, syn)
         max_dd = min(max_dd, syn / peak - 1)
-    divs_ttm = sum(x["amount"] for x in ledger if x["status"] == "credited"
+    divs_ttm = sum(x["amount"] for x in ledger if x["status"] in ("credited", "due")
                    and date.fromisoformat(x["pay_date"]) > today - timedelta(days=365))
     fwd_income, cost_basis = 0.0, 0.0
     for sym in held_syms:
@@ -917,7 +930,8 @@ def main():
         (f"DIVIDENDS (estimated from current shares): since last run ${credited:,.2f} | declared, not yet paid "
          f"${pending:,.2f}" if robinhood else
          f"DIVIDENDS: paid by Alpaca since inception ${credited:,.2f} | declared, not yet paid ${pending:,.2f} | "
-         f"parked reserve ${reserve:,.2f} (never invested, not in performance) | equity ex-reserve "
+         f"overdue, covered from the reserve ${covered:,.2f} | reserve left ${max(0.0, reserve - covered):,.2f} "
+         f"(not invested, not in performance) | equity ex-reserve "
          f"${syn_equity:,.2f} | spendable ${spendable:,.2f}"),
         f"MARKET STATUS: {'open' if market_open else 'closed'} (next open {clock.get('next_open', '')[:16]})",
         f"SCREEN USED: {scores[0]['as_of']} crown_scores.csv ({len(scores)} scored) | "
@@ -928,13 +942,17 @@ def main():
     last_run = (state or {}).get("last_run")
     received = [x for x in ledger if x["status"] == "credited"
                 and (not last_run or x.get("paid_date", x["pay_date"]) > last_run)]
-    upcoming = [x for x in ledger if x["status"] in ("pending", "due")]
+    upcoming = [x for x in ledger if x["status"] == "pending"]
+    overdue = [x for x in ledger if x["status"] == "due"]
     lines.append(f"received since {last_run or 'inception'}: {len(received)} payments, "
                  f"${sum(x['amount'] for x in received):,.2f} | declared, not yet paid: {len(upcoming)} payments, "
                  f"${sum(x['amount'] for x in upcoming):,.2f}")
     for x in received:
         lines.append(f"- {x['symbol']}: ${x['amount']:,.2f} paid {x.get('paid_date', x['pay_date'])}"
                      f"{' (special)' if x['special'] else ''}")
+    if overdue:
+        lines.append(f"overdue, not paid by Alpaca yet: {len(overdue)} payments, ${covered:,.2f}, covered from the reserve: "
+                     + ", ".join(f"{x['symbol']} ${x['amount']:,.2f} ({x['pay_date']})" for x in overdue))
     lines += ["", "SECTOR WEIGHTS (buys go to the most underweight sector first):",
               "| sector | weight | target | gap |", "|---|---|---|---|"]
     for sec in sorted(sector_target, key=lambda s: -sector_gap.get(s, 0)):
@@ -988,9 +1006,9 @@ def main():
                   f"forward annual dividend income ${fwd_income:,.2f} | yield on cost "
                   f"{(fwd_income / cost_basis if cost_basis else 0):.2%}"]
     else:
-        lines += ["", "PERFORMANCE (since inception, equity ex-reserve, including dividends paid):",
+        lines += ["", "PERFORMANCE (since inception, equity ex-reserve, including dividends paid or covered):",
                   f"portfolio {pct(port_return)} | SPY {pct(bench_return('SPY'))} | NOBL {pct(bench_return('NOBL'))} | "
-                  f"max drawdown {max_dd:.2%} | dividends received TTM ${divs_ttm:,.2f} | "
+                  f"max drawdown {max_dd:.2%} | dividends earned TTM ${divs_ttm:,.2f} | "
                   f"forward annual dividend income ${fwd_income:,.2f} | yield on cost "
                   f"{(fwd_income / cost_basis if cost_basis else 0):.2%}"]
     lines += [
