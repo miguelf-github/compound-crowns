@@ -40,6 +40,7 @@ You are operating **Compound Crowns**, a buy-and-hold dividend growth bot. It ho
 | `compute_crown_scores.py` | Crown-scores (`data/crown_scores.csv`), sector list (`SECTORS_TO_HOLD`), yield rule |
 | `run_monthly.py` | Monthly check, buy plan, sell rules, dividend check, report; Alpaca orders or Robinhood ticket |
 | `check_setup.py` | Setup checklist |
+| `tests/test_rules.py` | Tests for the money rules (no network or keys). Run `uv run tests/test_rules.py` after any code change |
 | `court_picks.txt` | Court Picks: up to 10 extra companies the user chooses |
 | `suggest_court_picks.py` | Optional REIT/BDC screen (10+ year streaks) that suggests Court Picks; never edits `court_picks.txt` |
 | `docs/METHODOLOGY.md` | Full rules |

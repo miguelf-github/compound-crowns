@@ -53,7 +53,7 @@ The full rule set is in [docs/METHODOLOGY.md](docs/METHODOLOGY.md).
 
 **Yield rule.** A yield under 1.5% takes too long to compound into meaningful income, so such a company can only be selected if its 10-year dividend growth is 10% or more (the −1 yield point still applies).
 
-**Payout rule.** Dividends that take 90% or more of free cash flow aren't well covered. That costs a company 5 points, so it ranks lower and rarely makes the portfolio, and a holding that reaches that level gets no new money until it recovers: buying the dip on an uncovered dividend is a bet. It is never sold for this reason. Energy loses only 2 points and is still bought, because its cash flow swings with commodity prices.
+**Payout rule.** Dividends that take 90% or more of free cash flow aren't well covered. That costs a company 5 points, so it ranks lower and is passed over when a slot opens unless nothing else is eligible, and a holding that reaches that level gets no new money until it recovers: buying the dip on an uncovered dividend is a bet. It is never sold for this reason. Only recent, true free cash flow counts: weaker figures are flagged and earn no payout point. Energy loses only 2 points and is still bought, because its cash flow swings with commodity prices.
 
 ### Monthly rules
 
@@ -79,7 +79,7 @@ When a sell rule flags a holding, it appears under **Decisions needed** in the m
 
 ### Dividend ledger (Alpaca paper)
 
-Alpaca's documentation says paper accounts don't simulate dividends, although an occasional one is credited. Each run reads the dividends Alpaca paid and estimates the upcoming ones from Alpaca's dividend history and the account's own fills (shares held before each ex-date × dividend per share). A dividend past its pay date that Alpaca hasn't paid is listed as overdue and covered from a $5,000 parked cash reserve, so it can be invested and counts in performance. If Alpaca pays it later, the cover ends, so it is never counted twice. The rest of the reserve is never invested and is left out of performance (equity minus the reserve, plus covered dividends). The SPY and NOBL benchmarks include their dividends.
+Alpaca's documentation says paper accounts don't simulate dividends, although an occasional one is credited. Each run reads the dividends Alpaca paid and estimates the upcoming ones from Alpaca's dividend history and the account's own fills (shares held before each ex-date × dividend per share). A dividend past its pay date that Alpaca hasn't paid is listed as overdue and covered from a $5,000 parked cash reserve, so it can be invested and counts in performance. If Alpaca pays it later, the cover ends, so it is never counted twice. A payment is matched to a dividend by amount and date; one that fits none is counted as cash and flagged, and a reversed payment makes the dividend owed again. The rest of the reserve is never invested and is left out of performance (equity minus the reserve, plus covered dividends). The SPY and NOBL benchmarks include their dividends.
 
 ## Sectors
 

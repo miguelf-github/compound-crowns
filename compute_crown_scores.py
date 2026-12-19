@@ -85,6 +85,10 @@ LOW_YIELD_MIN_DGR10 = 0.10
 PAYOUT_LIMIT = 0.90
 HIGH_PAYOUT_POINTS = -5
 PAYOUT_EXEMPT_SECTORS = {"Energy"}
+# Only a recent, true free cash flow figure can earn the payout point, take the 5-point penalty or pause buying.
+# Anything weaker (no capital spending, earnings instead of cash flow, or old data) scores 0, or -2 when it's high.
+PAYOUT_STALE_DAYS = 200
+PAYOUT_STALE_DAYS_ANNUAL = 460  # IFRS filers, who report cash flow to the SEC once a year
 # User rule: these always take the high-payout penalty (-2), whatever the computed ratio.
 PAYOUT_PENALTY_OVERRIDES = {
     "XOM": "known high payout ratio (user rule)",
@@ -512,32 +516,51 @@ def yield_block(yld, dgr10):
     return ""
 
 
-def payout_block(sector, payout):
-    """Reason the payout rule stops buying a stock, or '' if it doesn't. An unknown payout doesn't stop it."""
-    if payout is None or sector in PAYOUT_EXEMPT_SECTORS or 0 <= payout < PAYOUT_LIMIT:
+def payout_weakness(basis, today):
+    """Why a payout figure can't be trusted for the payout rule, or '' if it's recent, true free cash flow."""
+    if not basis.startswith("FCF"):
+        return "it leaves out capital spending" if basis.startswith("OCF") else "it isn't based on cash flow"
+    end = re.search(r"TTM to (\d{4}-\d{2}-\d{2})", basis)
+    if not end:
+        return "its date is unknown"
+    age = (today - date.fromisoformat(end.group(1))).days
+    return f"the data is {age} days old" if age > (PAYOUT_STALE_DAYS_ANNUAL if "IFRS" in basis else PAYOUT_STALE_DAYS) else ""
+
+
+def payout_block(sector, payout, basis, today):
+    """Reason the payout rule stops buying a stock, or '' if it doesn't. Unknown or weak figures don't stop it."""
+    if payout is None or sector in PAYOUT_EXEMPT_SECTORS or 0 <= payout < PAYOUT_LIMIT or payout_weakness(basis, today):
         return ""
     return ("dividends not covered: free cash flow is negative" if payout < 0
             else f"payout {payout:.0%} of free cash flow >= {PAYOUT_LIMIT:.0%}")
 
 
+def row_payout_high(row):
+    """True when a score row's own payout figure would stop the bot from buying it."""
+    payout = float(row["payout"]) if row.get("payout") not in (None, "") else None
+    return bool(payout_block(row["sector"], payout, row["payout_basis"], date.fromisoformat(row["as_of"])))
+
+
 def select_portfolio(ranked):
     """Best name in every sector we hold (pass 1), then fill by rank under the sector cap (pass 2).
 
-    Companies blocked by the yield rule are skipped.
+    Companies blocked by the yield rule are skipped. Companies the payout rule wouldn't buy are passed over, so
+    they don't hold an empty slot; they only fill slots that nothing else is eligible for.
     """
     pool = [r for r in ranked if r["sector"] in sectors_to_hold() and not r.get("blocked")]
+    buyable = [r for r in pool if not row_payout_high(r)]
     selected, per_sector = [], {}
-    for r in pool:
+    for r in buyable:
         if r["sector"] not in per_sector:
             selected.append(r)
             per_sector[r["sector"]] = 1
-    for r in pool:
+    for r in buyable + [r for r in pool if row_payout_high(r)]:
         if len(selected) >= TARGET_POSITIONS:
             break
-        if r in selected or per_sector[r["sector"]] >= MAX_PER_SECTOR:
+        if r in selected or per_sector.get(r["sector"], 0) >= MAX_PER_SECTOR:
             continue
         selected.append(r)
-        per_sector[r["sector"]] += 1
+        per_sector[r["sector"]] = per_sector.get(r["sector"], 0) + 1
     return sorted(selected, key=lambda r: r["rank"])
 
 
@@ -554,10 +577,14 @@ def pts_streak(y):   return 3 if y >= 50 else 2 if y >= 35 else 1
 def pts_dgr5(g):     return 2 if g >= .10 else 1 if g >= .05 else 0 if g >= .03 else -1
 def pts_dgr10(g):    return 3 if g >= .08 else 2 if g >= .04 else 0 if g >= .02 else -1
 def pts_yield(y):    return 2 if y >= .035 else 1 if y >= .015 else -1
-def pts_payout(p, sector):
-    if p < 0 or p >= PAYOUT_LIMIT:
-        return HIGH_PAYOUT_POINTS if payout_block(sector, p) else -2
-    return 0 if p >= .60 else 1
+def pts_payout(sym, sector, payout, basis, today):
+    if sym in PAYOUT_PENALTY_OVERRIDES:
+        return -2
+    if payout is None:
+        return 0
+    if payout < 0 or payout >= PAYOUT_LIMIT:
+        return HIGH_PAYOUT_POINTS if payout_block(sector, payout, basis, today) else -2
+    return 1 if payout < .60 and not payout_weakness(basis, today) else 0
 
 
 def rank_rows(rows):
@@ -624,6 +651,8 @@ def main():
             flags += payout_flags
             if payout is None:
                 flags.append(f"payout missing ({payout_basis})")
+            elif (weak := payout_weakness(payout_basis, today)):
+                flags.append(f"weak payout figure: {weak}")
 
         intl, intl_basis = intl_sales(sec, cik) if (INTL_SALES_FACTOR and cik) else (None, "factor off")
         if INTL_SALES_FACTOR and intl is None and old_cik:
@@ -658,10 +687,9 @@ def main():
             "pts_dgr5": pts_dgr5(r["dgr5"]),
             "pts_dgr10": pts_dgr10(r["dgr10"]),
             "pts_yield": pts_yield(yld) if yld is not None else 0,
-            "pts_payout": pts_payout(payout, r["sector"]) if payout is not None else 0,
+            "pts_payout": pts_payout(sym, r["sector"], payout, payout_basis, today),
         }
         if sym in PAYOUT_PENALTY_OVERRIDES:
-            pts["pts_payout"] = -2
             flags.append(f"payout docked to -2: {PAYOUT_PENALTY_OVERRIDES[sym]}")
         rows.append({
             "symbol": sym, "company": r["company"], "sector": r["sector"],

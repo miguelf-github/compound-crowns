@@ -39,8 +39,8 @@ import requests
 from dotenv import load_dotenv
 
 from compute_crown_scores import (FREEZE_MONTHS, MAX_PER_SECTOR, PAYOUT_LIMIT, SEC_TICKERS, TARGET_POSITIONS,
-                                  company_facts, dividend_flags, payout_block, payout_from_sec, payout_readings, pts_payout,
-                                  rank_rows, sec_get, sectors_to_hold,
+                                  company_facts, dividend_flags, payout_block, payout_from_sec, payout_readings,
+                                  payout_weakness, pts_payout, rank_rows, row_payout_high, sec_get, sectors_to_hold,
                                   select_portfolio)
 
 ROOT = Path(__file__).parent
@@ -74,7 +74,8 @@ DRIP_ENABLED = False
 # Payout rule (PAYOUT_LIMIT, checked every run): a high payout lowers the score and rank, and pauses new buys until
 # it recovers. It never sells.
 # Energy is exempt, and Court Picks are the user's call, so for those it's only an alert.
-PAYOUT_STALE_DAYS = 200         # older SEC figures get a data flag (annual-only filers: 460)
+# Matching Alpaca's dividend payments to the estimates: the amount must fit (lower is allowed for withholding tax).
+PAID_MIN, PAID_MAX = 0.65, 1.05
 # Low turnover: this is a buy-and-hold bot, not a trader. Every sale is a taxable event, so the only sells are
 # rule exits (dividend cut, dividend freeze, corporate event). Overweight positions are not trimmed; new money
 # goes to the underweight ones instead. Set TRIM_OVERWEIGHTS = True to trim above POSITION_HARD_CAP.
@@ -286,7 +287,8 @@ def spin_adjusted(sym, events, spins, today):
     """(history, verdict) for a holding. history is its regular dividend per ORIGINAL share, newest first: after
     each spin-off, the spun-off company's dividend times the shares received per parent share is added. verdict is
     None, ("wait", text) while the new company hasn't declared a dividend, or ("cut", text) when the dividend per
-    original share fell after a spin-off in the last FREEZE_MONTHS."""
+    original share fell after a spin-off in the last FREEZE_MONTHS. Both the first combined dividend and the latest
+    one are checked, so a later raise doesn't hide a cut."""
     hist, verdict = regular_history(events, sym, today), None
     for sp in sorted(spins.get(sym, []), key=lambda s: s["ex_date"]):
         ex = date.fromisoformat(sp["ex_date"])
@@ -305,13 +307,24 @@ def spin_adjusted(sym, events, spins, today):
                 r = next((r for cd, r in reversed(child_hist) if cd <= d + timedelta(days=92)), None)
             return (r or 0.0) * ratio
 
+        own_hist = hist
         hist = [(d, r + child_rate(d)) if d >= ex else (d, r) for d, r in hist]
         before = next((r for d, r in hist if d < ex), None)
-        after = next((r for d, r in hist if d >= ex), None)
+        # First combined dividend: the parent's first one after the spin-off plus the new company's, which may have
+        # started paying later.
+        first_day, own = next(((d, r) for d, r in reversed(own_hist) if d >= ex), (None, None))
+        first = None
+        if first_day:
+            started = next((r for cd, r in child_hist if cd <= first_day), child_hist[-1][1] if child_hist else 0.0)
+            first = own + started * ratio
+        latest = next((r for d, r in hist if d >= ex), None)
+        after = None if first is None else min(first, latest)
         months = (today - ex).days / 30.44
         if before and after is not None and after < before * 0.98:
             text = (f"spun off {child} on {ex} ({ratio:g} {child} per share); dividend per original share "
                     f"{before:.4f} before, {after:.4f} after (including {child})")
+            if latest >= before * 0.98:
+                text += f"; since raised to {latest:.4f}"
             if not child_hist and months < SPIN_WAIT_MONTHS:
                 until = ex + timedelta(days=round(SPIN_WAIT_MONTHS * 30.44))
                 verdict = ("wait", f"{text}. {child} hasn't declared a dividend yet, so the cut check waits until {until}.")
@@ -334,6 +347,24 @@ def shares_before(fills, symbol, ex_date, splits):
     return qty
 
 
+def with_spin_shares(fills, spins, splits, held, today):
+    """The account's fills plus the shares it received in spin-offs, which have no fill of their own, so dividends on
+    them are counted. `held` maps each symbol to the shares held now; a spun-off company that was never in the
+    account is left out."""
+    fills = list(fills)
+    for parent, sp in sorted(((p, s) for p, v in spins.items() for s in v), key=lambda x: x[1]["ex_date"]):
+        ex, child = date.fromisoformat(sp["ex_date"]), our_sym(sp["new_symbol"])
+        traded = any(f["symbol"] == child for f in fills)
+        owned = shares_before(fills, parent, ex, splits)
+        if ex > today or owned <= 0 or not (held.get(child) or traded):
+            continue
+        qty = owned * float(sp.get("new_rate") or 0) / float(sp.get("source_rate") or 1)
+        if not traded and not any(our_sym(s["symbol"]) == child for s in splits):
+            qty = held[child]  # what actually arrived (fractions can be paid out as cash)
+        fills.append({"symbol": child, "date": ex - timedelta(days=1), "qty": qty})
+    return fills
+
+
 def build_ledger(events, fills, splits, today):
     """Every dividend the account would have earned since its first fill."""
     ledger = []
@@ -350,54 +381,110 @@ def build_ledger(events, fills, splits, today):
     return sorted(ledger, key=lambda x: (x["pay_date"], x["symbol"]))
 
 
+def find_unpaid(rows, sym, day, amount, record_date):
+    """The unpaid estimate a payment belongs to, or None. The amount has to fit, the pay date can't be more than 7
+    days ahead (Alpaca can pay weeks late), and a record date, when Alpaca gives one, has to match the ex-date."""
+    fits = []
+    for x in rows:
+        ahead = (date.fromisoformat(x["pay_date"]) - day).days
+        if x["symbol"] != sym or x["status"] != "pending" or ahead > 7 or not x["amount"]:
+            continue
+        if not x["amount"] * PAID_MIN - 0.01 <= amount <= x["amount"] * PAID_MAX + 0.01:
+            continue
+        off = abs((date.fromisoformat(x["ex_date"]) - record_date).days) if record_date else 0
+        if off <= 10:
+            fits.append((off, abs(amount / x["amount"] - 1) > 0.02, abs(ahead), x))
+    return min(fits, key=lambda f: f[:3])[3] if fits else None
+
+
 def apply_paid(ledger, paid, today):
     """Merge the estimated ledger with the dividends Alpaca actually paid. Paid rows are 'credited' with the
-    amount Alpaca paid; rows past their pay date that Alpaca hasn't paid yet are 'due'; payments the estimate
-    missed get their own rows."""
+    amount Alpaca paid; rows past their pay date that Alpaca hasn't paid yet are 'due'. A payment that fits no
+    estimate gets its own row, marked 'unmatched', and never cancels a missing dividend. A reversal (negative
+    payment) makes the dividend it takes back unpaid again."""
     rows = [dict(x, status="pending") for x in ledger]
-    for p in paid:
+    for p in sorted(paid, key=lambda p: p["date"][:10]):
         sym, day, amount = our_sym(p["symbol"]), date.fromisoformat(p["date"][:10]), float(p["net_amount"])
-        # Alpaca can pay weeks late, so take the unpaid dividend with the closest pay date, at most 7 days ahead.
-        # A late payment left unmatched would be counted twice: once as paid and once as covered.
-        match = min((x for x in rows if x["symbol"] == sym and x["status"] == "pending"
-                     and (date.fromisoformat(x["pay_date"]) - day).days <= 7),
-                    key=lambda x: abs((date.fromisoformat(x["pay_date"]) - day).days), default=None)
+        text = p.get("description") or ""
+        if amount < 0:
+            back = next((x for x in reversed(rows) if x["symbol"] == sym and x["status"] == "credited"
+                         and abs(x["amount"] + amount) < 0.011), None)
+            if back and "estimate" in back:
+                back.update(amount=back.pop("estimate"), status="pending")
+                del back["paid_date"]
+                continue
+            if back:  # the payment had no estimate either, so both simply go
+                rows.remove(back)
+                continue
+        rec = re.search(r"Rec Date: (\d{4}-\d{2}-\d{2})", text)
+        match = find_unpaid(rows, sym, day, amount, date.fromisoformat(rec.group(1)) if rec else None)
         if match:
-            match.update(amount=round(amount, 2), status="credited", paid_date=day.isoformat())
+            match.update(estimate=match["amount"], amount=round(amount, 2), status="credited", paid_date=day.isoformat())
         else:
-            qty = re.search(r"Pos QTY: ([\d.]+)", p.get("description") or "")
+            qty = re.search(r"Pos QTY: ([\d.]+)", text)
             rows.append({"symbol": sym, "ex_date": "-", "pay_date": day.isoformat(), "paid_date": day.isoformat(),
                          "rate": float(p.get("per_share_amount") or 0), "shares": float(qty.group(1)) if qty else 0,
-                         "amount": round(amount, 2), "special": False, "status": "credited"})
+                         "amount": round(amount, 2), "special": False, "status": "credited", "unmatched": True})
     for x in rows:
         if x["status"] == "pending" and date.fromisoformat(x["pay_date"]) <= today:
             x["status"] = "due"
     return sorted(rows, key=lambda x: (x["pay_date"], x["symbol"]))
 
 
-def payout_check(syms, sector_of, picks, today):
+class SecPayouts:
+    """Current payout figures from SEC filings, fetched once per stock per run."""
+
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers["User-Agent"] = (os.getenv("SEC_USER_AGENT", "").strip()
+                                              or "Compound Crowns research script (personal use)")
+        self.ciks, self.seen = None, {}
+
+    def connect(self):
+        if self.ciks is None:
+            tickers = sec_get(self.session, SEC_TICKERS, "company_tickers.json")
+            self.ciks = {v["ticker"].upper(): v["cik_str"] for v in tickers.values()}
+
+    def get(self, sym):
+        """(payout, basis, recent quarterly readings)"""
+        self.connect()
+        if sym not in self.seen:
+            facts = company_facts(self.session, self.ciks, sym)[2]
+            payout, basis = payout_from_sec(facts)[:2] if facts else (None, "no SEC data")
+            self.seen[sym] = payout, basis, payout_readings(facts) if facts else []
+        return self.seen[sym]
+
+    def is_high(self, row, today):
+        """Would the payout rule stop buying this score row's company today? Uses the score file if SEC is down."""
+        try:
+            payout, basis, _ = self.get(row["symbol"])
+        except (Exception, SystemExit):
+            return row_payout_high(row)
+        return bool(payout_block(row["sector"], payout, basis, today))
+
+
+def payout_check(syms, sector_of, picks, today, source):
     """Each stock's latest dividends / free cash flow from SEC filings. Returns (alerts, data flags, pauses,
     high), where pauses maps each stock the payout rule stops buying to the reason, and high maps each of those
-    stocks to its payout."""
+    stocks to its (payout, basis)."""
     alerts, flags, pauses, high_payouts = [], [], {}, {}
-    session = requests.Session()
-    session.headers["User-Agent"] = (os.getenv("SEC_USER_AGENT", "").strip()
-                                     or "Compound Crowns research script (personal use)")
     try:
-        ciks = {v["ticker"].upper(): v["cik_str"] for v in sec_get(session, SEC_TICKERS, "company_tickers.json").values()}
+        source.connect()
     except (Exception, SystemExit) as err:  # the SEC being down must not stop the monthly run
         return [], [f"payout rule NOT applied to any stock this run: SEC data unavailable ({err})"], {}, {}
     for sym in sorted(syms):
         try:
-            _, _, facts = company_facts(session, ciks, sym)
-            payout, basis, _ = payout_from_sec(facts) if facts else (None, "no SEC data", [])
-            readings = payout_readings(facts) if facts else []
+            payout, basis, readings = source.get(sym)
         except (Exception, SystemExit) as err:
             flags.append(f"{sym}: payout rule NOT applied, the check failed ({err})")
             continue
         if payout is None:
             flags.append(f"{sym}: payout can't be checked ({basis})")
             continue
+        weak = payout_weakness(basis, today)
+        if weak:
+            flags.append(f"{sym}: weak payout figure ({'negative' if payout < 0 else f'{payout:.0%}'}, {basis}): {weak}, "
+                         f"so it earns no point and can't pause buying")
         if payout < 0 or payout >= PAYOUT_LIMIT:
             what = "free cash flow" if basis.startswith("FCF") else "operating cash flow" if basis.startswith("OCF") else "earnings"
             level = f"{payout:.0%} of {what}" if payout >= 0 else f"more than its {what}, which is negative"
@@ -407,24 +494,19 @@ def payout_check(syms, sector_of, picks, today):
                 high = sum(f <= 0 or x / f >= PAYOUT_LIMIT for _, x, f in readings)
                 msg += (f". Paid ${d / 1e6:,.0f}M against ${fcf / 1e6:,.0f}M of free cash flow; at or over "
                         f"{PAYOUT_LIMIT:.0%} in {high} of the last {len(readings)} quarterly readings")
-            blocked = payout_block(sector_of.get(sym), payout)
+            blocked = payout_block(sector_of.get(sym), payout, basis, today)
             if blocked:
-                high_payouts[sym] = payout
+                high_payouts[sym] = payout, basis
             if sym in picks:
                 msg += ". Alert only: Court Picks are your call."
             elif blocked:
                 pauses[sym] = blocked
                 msg += ". New buys are paused until it recovers; nothing is sold."
+            elif weak:
+                msg += f". Alert only: {weak}, so check the company's cash flow yourself."
             else:
                 msg += f". Alert only: {sector_of.get(sym)} is exempt because its cash flow swings with commodity prices."
             alerts.append(msg)
-        if basis.startswith("OCF") and sector_of.get(sym) != "Financials":
-            flags.append(f"{sym}: payout ({payout:.0%}) leaves out capital spending, which SEC data doesn't show for it, "
-                         f"so it looks safer than it is")
-        end = re.search(r"TTM to (\d{4}-\d{2}-\d{2})", basis)
-        age = (today - date.fromisoformat(end.group(1))).days if end else 0
-        if age > (460 if "IFRS" in basis else PAYOUT_STALE_DAYS):
-            flags.append(f"{sym}: payout data is {age} days old ({basis})")
     return alerts, flags, pauses, high_payouts
 
 
@@ -472,37 +554,39 @@ def load_scores():
         rows = list(csv.DictReader(f))
     for r in rows:
         r["rank"], r["crown_score"] = int(r["rank"]), int(r["crown_score"])
-        payout = float(r["payout"]) if r.get("payout") else None
-        if payout_block(r["sector"], payout):  # score files written before the payout rule used a smaller penalty
-            apply_payout(r, payout)
+        # Re-apply the payout points, so score files written under older payout rules still rank correctly.
+        apply_payout(r, float(r["payout"]) if r.get("payout") else None, r["payout_basis"], date.fromisoformat(r["as_of"]))
     return rank_rows(rows)
 
 
-def apply_payout(row, payout):
-    """Update a score row in place for a new payout figure."""
-    points = pts_payout(payout, row["sector"])
+def apply_payout(row, payout, basis, today):
+    """Update a score row in place for a payout figure."""
+    points = pts_payout(row["symbol"], row["sector"], payout, basis, today)
     row["crown_score"] += points - int(row["pts_payout"])
-    row["pts_payout"], row["payout"] = points, payout
+    row["pts_payout"], row["payout"], row["payout_basis"] = points, payout, basis
 
 
-def score_with_payouts(scores, payouts):
-    """Each stock's (score, rank) after replacing the payouts in `payouts` with current ones."""
+def score_with_payouts(scores, payouts, today):
+    """Each stock's (score, rank) after replacing the payouts in `payouts` with current (payout, basis) figures."""
     rows = [dict(r) for r in scores]
     for r in rows:
         if r["symbol"] in payouts:
-            apply_payout(r, payouts[r["symbol"]])
+            apply_payout(r, *payouts[r["symbol"]], today)
     return {r["symbol"]: (r["crown_score"], r["rank"]) for r in rank_rows(rows)}
 
 
-def replacement(scores, sector, selected_syms, sold_syms):
+def replacement(scores, sector, selected_syms, sold_syms, is_high=row_payout_high):
+    """The best company for an open slot: same sector first, then any sector with room. Companies the payout rule
+    wouldn't buy (is_high) are passed over, and used only if nothing else is eligible."""
     per_sector = {}
     for r in scores:
         if r["symbol"] in selected_syms:
             per_sector[r["sector"]] = per_sector.get(r["sector"], 0) + 1
     pool = [r for r in scores if r["symbol"] not in selected_syms and r["symbol"] not in sold_syms
             and r["sector"] in sectors_to_hold() and not r.get("blocked")]
-    same = next((r for r in pool if r["sector"] == sector), None)
-    return same or next((r for r in pool if per_sector.get(r["sector"], 0) < MAX_PER_SECTOR), None)
+    in_order = ([r for r in pool if r["sector"] == sector]
+                + [r for r in pool if r["sector"] != sector and per_sector.get(r["sector"], 0) < MAX_PER_SECTOR])
+    return next((r for r in in_order if not is_high(r)), in_order[0] if in_order else None)
 
 
 def months_between(a, b):
@@ -672,10 +756,15 @@ def main():
         spendable = max(0.0, cash - CASH_BUFFER * syn_equity)
     else:
         # --- dividends: real cash credited by Alpaca, plus estimates for the ones not paid yet ---
-        estimated = build_ledger({s: events.get(s, []) for s in held_syms | {f["symbol"] for f in fills}},
-                                 fills, splits, today)
+        share_log = with_spin_shares(fills, spins, splits, {our_sym(s): float(p["qty"]) for s, p in positions.items()}, today)
+        estimated = build_ledger({s: events.get(s, []) for s in held_syms | {f["symbol"] for f in share_log}},
+                                 share_log, splits, today)
         first_fill = min((f["date"] for f in fills), default=today)
         ledger = apply_paid(estimated, api.dividends_paid(first_fill - timedelta(days=1)), today)
+        for x in ledger:
+            if x.get("unmatched") and (today - date.fromisoformat(x["pay_date"])).days <= 45:
+                data_flags.append(f"{x['symbol']}: Alpaca's ${x['amount']:,.2f} dividend payment on {x['pay_date']} fits no "
+                                  f"expected dividend. It's counted as cash; check it isn't an overdue one.")
         credited = sum(x["amount"] for x in ledger if x["status"] == "credited")
         pending = sum(x["amount"] for x in ledger if x["status"] == "pending")
         # Overdue dividends are covered from the parked reserve until Alpaca pays them. A payment raises cash and
@@ -775,6 +864,11 @@ def main():
             alerts.append(f"{sym} is {mv / syn_equity:.1%} of equity, above the {POSITION_HARD_CAP:.0%} cap. "
                           f"Not trimmed (TRIM_OVERWEIGHTS is off); new money goes to other holdings.")
 
+    sec_payouts = SecPayouts()
+
+    def high_now(row):
+        return sec_payouts.is_high(row, today)
+
     def taken():
         return ({x["symbol"] for x in selected} | pick_set | {d["symbol"] for d in dethroned})
 
@@ -786,7 +880,7 @@ def main():
             sold_log.append({"symbol": s["symbol"], "date": today.isoformat(), "reason": s["reason"]})
             gone = next(x for x in selected if x["symbol"] == s["symbol"])
             selected.remove(gone)
-            rep = replacement(scores, gone["sector"], taken(), {x["symbol"] for x in sold_log})
+            rep = replacement(scores, gone["sector"], taken(), {x["symbol"] for x in sold_log}, high_now)
             if rep:
                 selected.append({"symbol": rep["symbol"], "sector": rep["sector"], "crown_score": rep["crown_score"],
                                  "role": "core", "selected_date": today.isoformat(), "first_buy_date": None})
@@ -797,7 +891,7 @@ def main():
         if gone:
             selected.remove(gone)
         sector = gone["sector"] if gone else (score_by.get(sym) or {}).get("sector", "")
-        rep = replacement(scores, sector, taken() | {sym}, {x["symbol"] for x in sold_log})
+        rep = replacement(scores, sector, taken() | {sym}, {x["symbol"] for x in sold_log}, high_now)
         dethroned.append({"symbol": sym, "date": today.isoformat(), "reason": reason,
                           "regent": rep["symbol"] if rep else None})
         if rep:
@@ -820,9 +914,10 @@ def main():
     # Payout rule: checked after replacements, so a new name with a high payout isn't bought either.
     slot_sector = {s["symbol"]: s["sector"] for s in selected + court_picks}
     sector_map = {sym: slot_sector.get(sym) or (score_by.get(sym) or {}).get("sector") for sym in held_syms | set(slot_sector)}
-    payout_alerts, payout_flags, payout_paused, high_payouts = payout_check(sector_map, sector_map, pick_set, today)
+    payout_alerts, payout_flags, payout_paused, high_payouts = payout_check(
+        sector_map, sector_map, pick_set, today, sec_payouts)
     alerts += payout_alerts
-    rescored = score_with_payouts(scores, high_payouts)
+    rescored = score_with_payouts(scores, high_payouts, today)
     for sym in sorted(set(high_payouts) & set(rescored)):
         (new, rank), was = rescored[sym], score_by[sym]
         change = (f"drops from {was['crown_score']} to {new} and its rank from #{was['rank']} to #{rank}"

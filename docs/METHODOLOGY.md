@@ -69,7 +69,9 @@ FULL_RESCREEN           = every January run (or first run ever)
 | **5-yr dividend growth** | ≥10% = 2 · 5–9.99% = 1 · 3–4.99% = 0 · <3% = −1 |
 | **10-yr dividend growth** | ≥8% = 3 · 4–7.99% = 2 · 2–3.99% = 0 · <2% = −1 |
 | **Yield** | ≥3.5% = 2 · 1.5–3.49% = 1 · <1.5% = −1 |
-| **Payout ratio** | <60% = 1 · 60–89% = 0 · ≥90% or negative earnings/FCF = −5 (Energy: −2) |
+| **Payout ratio** | <60% = 1 · 60–89% = 0 · ≥90% or negative earnings/FCF = −5 (Energy: −2) · weak figure = 0, or −2 when high |
+
+A payout figure is **weak** when it isn't recent, true free cash flow: no capital spending in the SEC data, earnings used instead, or figures over 200 days old (460 for IFRS filers, who report once a year).
 
 Tie-breakers, in order: higher `dgr10`, then lower `payout`, then longer `streak`.
 
@@ -78,6 +80,7 @@ Tie-breakers, in order: higher `dgr10`, then lower `payout`, then longer `streak
 1. Group the scored universe by GICS sector and rank within each sector by Crown-score.
 2. **Pass 1:** take the #1 stock from every sector that has at least one eligible stock.
 3. **Pass 2:** fill the remaining slots up to `TARGET_POSITIONS` from all leftover stocks, ranked by Crown-score, skipping any sector that already has `MAX_PER_SECTOR` names.
+   In both passes, skip companies the payout rule wouldn't buy (see Step 6, High payout); they only fill slots nothing else is eligible for. Replacements and Regents follow the same order, using current SEC figures.
 4. If fewer than 30 stocks qualify, hold fewer. Never relax the filters to reach 30.
 5. **Target weight** = (1 − `CASH_BUFFER`) / number of selected stocks, equal weight (≈3.3% each at 30).
 6. On January re-screens, **do not sell current holdings because they fell out of the top 30.** Only open slots (from Step 6 sells) get filled from the new ranking. Low turnover is the point.
@@ -118,9 +121,9 @@ Check every holding every run:
 3. **Corporate event:** acquired, delisted, or converted into a non-eligible structure → sell 100%, or let a cash acquisition settle.
 4. ~~Hard-cap trim~~ — off by default (see Step 5.7).
 
-**High payout (pauses buying, never sells).** Every run recalculates each stock's dividends ÷ free cash flow from its latest SEC filings. Outside Energy, at 90% or more or with negative free cash flow, the stock loses 5 points, so it ranks lower, and new buys are paused until the payout drops back under 90%; then buying resumes by itself. A sudden drop isn't treated as a chance to buy the dip: with the dividend uncovered, that's a bet on a recovery. The report shows a `HIGH PAYOUT` alert with the dollar figures and how many of the last four quarterly readings were over the line. Energy is exempt because its cash flow swings with commodity prices, and Court Picks are the user's call; both only get the alert.
+**High payout (pauses buying, never sells).** Every run recalculates each stock's dividends ÷ free cash flow from its latest SEC filings. Outside Energy, at 90% or more or with negative free cash flow, the stock loses 5 points, so it ranks lower, and new buys are paused until the payout drops back under 90%; then buying resumes by itself. A sudden drop isn't treated as a chance to buy the dip: with the dividend uncovered, that's a bet on a recovery. The report shows a `HIGH PAYOUT` alert with the dollar figures and how many of the last four quarterly readings were over the line. Only a recent, true free cash flow figure can pause buying; a weak one is listed as a data flag. Energy is exempt because its cash flow swings with commodity prices, and Court Picks are the user's call; both only get the alert.
 
-**Spin-offs.** When a holding spins off a company, its own dividend usually shrinks because the payout is now split between two companies. For spin-offs in the last 15 months, the cut check (rule 1) uses the dividend per *original* share: the parent's dividend plus the spun-off company's dividend times the shares received per parent share. If the new company hasn't declared a dividend yet, the check waits up to 6 months after the spin-off (reported as an alert) before calling a lower combined dividend a cut. An announced spin-off that hasn't happened yet is reported as an alert. Shares of the new company are never sold automatically: they're listed under "Decisions needed", where the user sells them (`--approve-sell SYM`) or keeps them with no new money (`--keep SYM`; no Regent, since they don't hold a slot).
+**Spin-offs.** When a holding spins off a company, its own dividend usually shrinks because the payout is now split between two companies. For spin-offs in the last 15 months, the cut check (rule 1) uses the dividend per *original* share: the parent's dividend plus the spun-off company's dividend times the shares received per parent share. If the new company hasn't declared a dividend yet, the check waits up to 6 months after the spin-off (reported as an alert) before calling a lower combined dividend a cut. Both the first combined dividend and the latest one are checked, so a later raise doesn't hide a cut. Dividends on the shares received are counted like any other. An announced spin-off that hasn't happened yet is reported as an alert. Shares of the new company are never sold automatically: they're listed under "Decisions needed", where the user sells them (`--approve-sell SYM`) or keeps them with no new money (`--keep SYM`; no Regent, since they don't hold a slot).
 
 **Non-US dividends.** Alpaca reports some non-US companies' dividends after foreign withholding tax, and the withholding rate in its data can change between quarters. For those dividends, a drop of less than 20% is listed as a data flag to verify against the company's declared dividend instead of a sell decision.
 
