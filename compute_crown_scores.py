@@ -94,6 +94,7 @@ PAYOUT_PENALTY_OVERRIDES = {
 # Companies whose SEC filer ID changed (e.g. a holding-company reorganization): history lives under the old ID.
 PREDECESSOR_CIKS = {
     "XOM": 34088,  # Exxon Mobil Corp, before the 2026 ExxonMobil Holdings reorganization
+    "SYY": 96021,  # Sysco Corp, before the 2026 Sysco Holdings reorganization
 }
 
 SEC_TICKERS = "https://www.sec.gov/files/company_tickers.json"
