@@ -38,7 +38,9 @@ from zoneinfo import ZoneInfo
 import requests
 from dotenv import load_dotenv
 
-from compute_crown_scores import (FREEZE_MONTHS, MAX_PER_SECTOR, TARGET_POSITIONS, dividend_flags, sectors_to_hold,
+from compute_crown_scores import (FREEZE_MONTHS, MAX_PER_SECTOR, PAYOUT_LIMIT, SEC_TICKERS, TARGET_POSITIONS,
+                                  company_facts, dividend_flags, payout_block, payout_from_sec, payout_readings, pts_payout,
+                                  rank_rows, sec_get, sectors_to_hold,
                                   select_portfolio)
 
 ROOT = Path(__file__).parent
@@ -69,6 +71,10 @@ DIVIDEND_RESERVE = 5_000.0      # parked paper cash: only covers dividends Alpac
 # off too). Each run reports the dividends received since the last run, and the buy engine deploys them,
 # with any other spendable cash, into the most underweight sectors first.
 DRIP_ENABLED = False
+# Payout rule (PAYOUT_LIMIT, checked every run): a high payout lowers the score and rank, and pauses new buys until
+# it recovers. It never sells.
+# Energy is exempt, and Court Picks are the user's call, so for those it's only an alert.
+PAYOUT_STALE_DAYS = 200         # older SEC figures get a data flag (annual-only filers: 460)
 # Low turnover: this is a buy-and-hold bot, not a trader. Every sale is a taxable event, so the only sells are
 # rule exits (dividend cut, dividend freeze, corporate event). Overweight positions are not trimmed; new money
 # goes to the underweight ones instead. Set TRIM_OVERWEIGHTS = True to trim above POSITION_HARD_CAP.
@@ -369,6 +375,59 @@ def apply_paid(ledger, paid, today):
     return sorted(rows, key=lambda x: (x["pay_date"], x["symbol"]))
 
 
+def payout_check(syms, sector_of, picks, today):
+    """Each stock's latest dividends / free cash flow from SEC filings. Returns (alerts, data flags, pauses,
+    high), where pauses maps each stock the payout rule stops buying to the reason, and high maps each of those
+    stocks to its payout."""
+    alerts, flags, pauses, high_payouts = [], [], {}, {}
+    session = requests.Session()
+    session.headers["User-Agent"] = (os.getenv("SEC_USER_AGENT", "").strip()
+                                     or "Compound Crowns research script (personal use)")
+    try:
+        ciks = {v["ticker"].upper(): v["cik_str"] for v in sec_get(session, SEC_TICKERS, "company_tickers.json").values()}
+    except (Exception, SystemExit) as err:  # the SEC being down must not stop the monthly run
+        return [], [f"payout rule NOT applied to any stock this run: SEC data unavailable ({err})"], {}, {}
+    for sym in sorted(syms):
+        try:
+            _, _, facts = company_facts(session, ciks, sym)
+            payout, basis, _ = payout_from_sec(facts) if facts else (None, "no SEC data", [])
+            readings = payout_readings(facts) if facts else []
+        except (Exception, SystemExit) as err:
+            flags.append(f"{sym}: payout rule NOT applied, the check failed ({err})")
+            continue
+        if payout is None:
+            flags.append(f"{sym}: payout can't be checked ({basis})")
+            continue
+        if payout < 0 or payout >= PAYOUT_LIMIT:
+            what = "free cash flow" if basis.startswith("FCF") else "operating cash flow" if basis.startswith("OCF") else "earnings"
+            level = f"{payout:.0%} of {what}" if payout >= 0 else f"more than its {what}, which is negative"
+            msg = f"HIGH PAYOUT {sym}: dividends are {level} ({basis})"
+            if readings and readings[0][0].isoformat() in basis:
+                end, d, fcf = readings[0]
+                high = sum(f <= 0 or x / f >= PAYOUT_LIMIT for _, x, f in readings)
+                msg += (f". Paid ${d / 1e6:,.0f}M against ${fcf / 1e6:,.0f}M of free cash flow; at or over "
+                        f"{PAYOUT_LIMIT:.0%} in {high} of the last {len(readings)} quarterly readings")
+            blocked = payout_block(sector_of.get(sym), payout)
+            if blocked:
+                high_payouts[sym] = payout
+            if sym in picks:
+                msg += ". Alert only: Court Picks are your call."
+            elif blocked:
+                pauses[sym] = blocked
+                msg += ". New buys are paused until it recovers; nothing is sold."
+            else:
+                msg += f". Alert only: {sector_of.get(sym)} is exempt because its cash flow swings with commodity prices."
+            alerts.append(msg)
+        if basis.startswith("OCF") and sector_of.get(sym) != "Financials":
+            flags.append(f"{sym}: payout ({payout:.0%}) leaves out capital spending, which SEC data doesn't show for it, "
+                         f"so it looks safer than it is")
+        end = re.search(r"TTM to (\d{4}-\d{2}-\d{2})", basis)
+        age = (today - date.fromisoformat(end.group(1))).days if end else 0
+        if age > (460 if "IFRS" in basis else PAYOUT_STALE_DAYS):
+            flags.append(f"{sym}: payout data is {age} days old ({basis})")
+    return alerts, flags, pauses, high_payouts
+
+
 def uncredited_on(ledger, day):
     """Dividends past their pay date on `day` that Alpaca had not paid by then (dollars)."""
     d = day.isoformat()
@@ -413,7 +472,26 @@ def load_scores():
         rows = list(csv.DictReader(f))
     for r in rows:
         r["rank"], r["crown_score"] = int(r["rank"]), int(r["crown_score"])
-    return sorted(rows, key=lambda r: r["rank"])
+        payout = float(r["payout"]) if r.get("payout") else None
+        if payout_block(r["sector"], payout):  # score files written before the payout rule used a smaller penalty
+            apply_payout(r, payout)
+    return rank_rows(rows)
+
+
+def apply_payout(row, payout):
+    """Update a score row in place for a new payout figure."""
+    points = pts_payout(payout, row["sector"])
+    row["crown_score"] += points - int(row["pts_payout"])
+    row["pts_payout"], row["payout"] = points, payout
+
+
+def score_with_payouts(scores, payouts):
+    """Each stock's (score, rank) after replacing the payouts in `payouts` with current ones."""
+    rows = [dict(r) for r in scores]
+    for r in rows:
+        if r["symbol"] in payouts:
+            apply_payout(r, payouts[r["symbol"]])
+    return {r["symbol"]: (r["crown_score"], r["rank"]) for r in rank_rows(rows)}
 
 
 def replacement(scores, sector, selected_syms, sold_syms):
@@ -739,6 +817,19 @@ def main():
         closes.update(cl)
         quotes.update(qu)
 
+    # Payout rule: checked after replacements, so a new name with a high payout isn't bought either.
+    slot_sector = {s["symbol"]: s["sector"] for s in selected + court_picks}
+    sector_map = {sym: slot_sector.get(sym) or (score_by.get(sym) or {}).get("sector") for sym in held_syms | set(slot_sector)}
+    payout_alerts, payout_flags, payout_paused, high_payouts = payout_check(sector_map, sector_map, pick_set, today)
+    alerts += payout_alerts
+    rescored = score_with_payouts(scores, high_payouts)
+    for sym in sorted(set(high_payouts) & set(rescored)):
+        (new, rank), was = rescored[sym], score_by[sym]
+        change = (f"drops from {was['crown_score']} to {new} and its rank from #{was['rank']} to #{rank}"
+                  if new != was["crown_score"] else f"is {new}, rank #{rank}, including the high-payout penalty")
+        alerts.append(f"{sym}: Crown-score {change} (of {len(scores)})")
+    data_flags += payout_flags
+
     # --- Steps 4-5: buy engine ---
     slots = selected + court_picks  # the scored 30 (with any Regents) plus up to 10 Court Picks
     target_weight = (1 - CASH_BUFFER) / len(slots)
@@ -764,14 +855,18 @@ def main():
                    if not e["special"] and e["ex_date"] <= today]
         last_inc, dflags = dividend_flags(regular, today)
         role = {"court_pick": "Court Pick", "regent": f"Regent for {s.get('regent_for')}"}.get(s.get("role"), "")
-        status = "PAUSED: sell decision needed" if sym in paused else ("; ".join(dflags) or f"ok (last raise {last_inc})")
-        holdings.append({"symbol": sym, "sector": s["sector"], "crown_score": s["crown_score"], "y": y, "shares": shares,
+        status = "PAUSED: sell decision needed" if sym in paused else "PAUSED: high payout" if sym in payout_paused else ("; ".join(dflags) or f"ok (last raise {last_inc})")
+        holdings.append({"symbol": sym, "sector": s["sector"], "y": y,
+                         "crown_score": rescored[sym][0] if sym in high_payouts and sym in rescored else s["crown_score"], "shares": shares,
                          "mv": mv, "weight": mv / syn_equity if syn_equity else 0, "target": target, "gap": gap,
                          "streak": f"{role}: {status}" if role else status})
         if gap <= 0:
             continue
         if sym in paused:
             skipped.append((sym, "paused: a sell rule flagged it; waiting for your decision"))
+            continue
+        if sym in payout_paused:
+            skipped.append((sym, f"paused: {payout_paused[sym]}"))
             continue
         if args.deploy_all:
             mult, why = 1.0, "deploy-all: full target"
@@ -996,7 +1091,7 @@ def main():
     if court_picks:
         lines += ["", f"COURT PICKS ({len(court_picks)} of {MAX_COURT_PICKS} extra slots, from court_picks.txt): "
                   + ", ".join(p["symbol"] for p in court_picks)]
-    lines += ["", "ALERTS (sell rules, overweights, spin-offs):"] + ([f"- {a}" for a in alerts] or ["- none"])
+    lines += ["", "ALERTS (sell rules, high payouts, overweights, spin-offs):"] + ([f"- {a}" for a in alerts] or ["- none"])
     lines += ["", "DATA FLAGS:"] + ([f"- {d}" for d in data_flags] or ["- none"])
     if notes:
         lines += ["", "NOTES:"] + [f"- {n}" for n in notes]

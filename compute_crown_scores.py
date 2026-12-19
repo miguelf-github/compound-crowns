@@ -78,6 +78,13 @@ MAX_DPS_AGE_DAYS = 270  # older SEC per-share dividend data counts as missing
 # It still takes the -1 yield point in the Crown-score either way.
 YIELD_FLOOR = 0.015
 LOW_YIELD_MIN_DGR10 = 0.10
+# Payout rule: dividends at PAYOUT_LIMIT or more of free cash flow (or negative free cash flow) mean the cash isn't
+# covering the dividend. That costs HIGH_PAYOUT_POINTS, enough to drop a good company out of the top 30, and the
+# monthly run doesn't buy the stock until the payout recovers. Energy loses only 2 points and is still bought,
+# because its cash flow swings with commodity prices and high readings come and go with the cycle.
+PAYOUT_LIMIT = 0.90
+HIGH_PAYOUT_POINTS = -5
+PAYOUT_EXEMPT_SECTORS = {"Energy"}
 # User rule: these always take the high-payout penalty (-2), whatever the computed ratio.
 PAYOUT_PENALTY_OVERRIDES = {
     "XOM": "known high payout ratio (user rule)",
@@ -218,6 +225,36 @@ def dps_growth(facts, years):
         if then:
             return (annual[last] / then) ** (1 / years) - 1
     return None
+
+
+def company_facts(session, cik_by_ticker, sym):
+    """SEC facts for a ticker, as (filer id, predecessor filer id, facts). Facts are None when SEC has none."""
+    cik = cik_by_ticker.get(sym.upper()) or cik_by_ticker.get(sym.upper().replace("-", "."))
+    facts = sec_get(session, SEC_FACTS.format(cik=cik), f"CIK{cik}.json") if cik else None
+    old_cik = PREDECESSOR_CIKS.get(sym)
+    if old_cik:  # merge the predecessor's history in; the current filer's facts win for the same period
+        old = sec_get(session, SEC_FACTS.format(cik=old_cik), f"CIK{old_cik}.json") or {}
+        merged = (facts or {"facts": {}}).setdefault("facts", {}).setdefault("us-gaap", {})
+        for concept, node in old.get("facts", {}).get("us-gaap", {}).items():
+            for unit, items in node.get("units", {}).items():
+                current = merged.setdefault(concept, {"units": {}})["units"].setdefault(unit, [])
+                current[:0] = items  # older filings first, so the current filer's values take precedence
+        facts = facts or {"facts": {"us-gaap": merged}}
+    return cik, old_cik, facts
+
+
+def payout_readings(facts, n=4):
+    """The last n trailing-twelve-month readings as (period end, dividends, free cash flow), newest first.
+    US-GAAP filers in USD with a capex line only; otherwise an empty list."""
+    divs, ocf, capex = (durations(facts, concepts, "USD") for concepts in (DIVIDENDS_PAID, OPERATING_CF, CAPEX))
+    out = []
+    for end in sorted({e for _, e in divs}, reverse=True):
+        d, o, k = (ttm(x, end)[0] for x in (divs, ocf, capex))
+        if None not in (d, o, k):
+            out.append((end, abs(d), o - abs(k)))
+        if len(out) == n:
+            break
+    return out
 
 
 def payout_from_sec(facts):
@@ -474,6 +511,14 @@ def yield_block(yld, dgr10):
     return ""
 
 
+def payout_block(sector, payout):
+    """Reason the payout rule stops buying a stock, or '' if it doesn't. An unknown payout doesn't stop it."""
+    if payout is None or sector in PAYOUT_EXEMPT_SECTORS or 0 <= payout < PAYOUT_LIMIT:
+        return ""
+    return ("dividends not covered: free cash flow is negative" if payout < 0
+            else f"payout {payout:.0%} of free cash flow >= {PAYOUT_LIMIT:.0%}")
+
+
 def select_portfolio(ranked):
     """Best name in every sector we hold (pass 1), then fill by rank under the sector cap (pass 2).
 
@@ -508,7 +553,21 @@ def pts_streak(y):   return 3 if y >= 50 else 2 if y >= 35 else 1
 def pts_dgr5(g):     return 2 if g >= .10 else 1 if g >= .05 else 0 if g >= .03 else -1
 def pts_dgr10(g):    return 3 if g >= .08 else 2 if g >= .04 else 0 if g >= .02 else -1
 def pts_yield(y):    return 2 if y >= .035 else 1 if y >= .015 else -1
-def pts_payout(p):   return -2 if p < 0 or p >= .90 else 0 if p >= .60 else 1
+def pts_payout(p, sector):
+    if p < 0 or p >= PAYOUT_LIMIT:
+        return HIGH_PAYOUT_POINTS if payout_block(sector, p) else -2
+    return 0 if p >= .60 else 1
+
+
+def rank_rows(rows):
+    """Sort by Crown-score, then tie-breakers (higher dgr10, lower payout, longer streak), and number the ranks."""
+    def key(x):
+        payout = float(x["payout"]) if x["payout"] not in (None, "") else -1
+        return -int(x["crown_score"]), -float(x["dgr10"]), payout if payout >= 0 else 9, -int(x["streak"])
+    rows.sort(key=key)
+    for rank, x in enumerate(rows, 1):
+        x["rank"] = rank
+    return rows
 
 
 def main():
@@ -555,17 +614,7 @@ def main():
         sym = r["symbol"]
         print(f"  [{i:2}/{n}] {sym}")
         flags = []
-        cik = cik_by_ticker.get(sym.upper()) or cik_by_ticker.get(sym.upper().replace("-", "."))
-        facts = sec_get(sec, SEC_FACTS.format(cik=cik), f"CIK{cik}.json") if cik else None
-        old_cik = PREDECESSOR_CIKS.get(sym)
-        if old_cik:  # merge the predecessor's history in; the current filer's facts win for the same period
-            old = sec_get(sec, SEC_FACTS.format(cik=old_cik), f"CIK{old_cik}.json") or {}
-            merged = (facts or {"facts": {}}).setdefault("facts", {}).setdefault("us-gaap", {})
-            for concept, node in old.get("facts", {}).get("us-gaap", {}).items():
-                for unit, items in node.get("units", {}).items():
-                    current = merged.setdefault(concept, {"units": {}})["units"].setdefault(unit, [])
-                    current[:0] = items  # older filings first, so the current filer's values take precedence
-            facts = facts or {"facts": {"us-gaap": merged}}
+        cik, old_cik, facts = company_facts(sec, cik_by_ticker, sym)
         if facts is None:
             flags.append("no SEC XBRL data")
             payout, payout_basis = None, "no SEC data"
@@ -608,7 +657,7 @@ def main():
             "pts_dgr5": pts_dgr5(r["dgr5"]),
             "pts_dgr10": pts_dgr10(r["dgr10"]),
             "pts_yield": pts_yield(yld) if yld is not None else 0,
-            "pts_payout": pts_payout(payout) if payout is not None else 0,
+            "pts_payout": pts_payout(payout, r["sector"]) if payout is not None else 0,
         }
         if sym in PAYOUT_PENALTY_OVERRIDES:
             pts["pts_payout"] = -2
@@ -627,11 +676,7 @@ def main():
             "flags": "; ".join(flags), "as_of": today.isoformat(),
         })
 
-    # Rank: Crown-score, then tie-breakers (higher dgr10, lower payout, longer streak).
-    rows.sort(key=lambda x: (-x["crown_score"], -x["dgr10"],
-                             x["payout"] if x["payout"] is not None and x["payout"] >= 0 else 9, -x["streak"]))
-    for rank, x in enumerate(rows, 1):
-        x["rank"] = rank
+    rank_rows(rows)
 
     fields = ["rank", "symbol", "company", "sector", "crown_score", "pts_streak", "pts_mcap", "pts_intl", "pts_dgr5",
               "pts_dgr10", "pts_yield", "pts_payout", "streak", "market_cap", "intl_pct", "intl_basis", "dgr5", "dgr10",

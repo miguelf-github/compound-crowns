@@ -12,7 +12,7 @@ Each run writes `data/reports/run_<date>_dryrun.md` and prints the same report:
 4. **Orders planned and skipped:** each buy or sell with quantity, limit price, value and reason, plus what was skipped and why.
 5. **Decisions needed:** holdings a sell rule flagged (dividend cut or suspension, freeze, corporate event). They get no new money until you choose `--approve-sell SYM` (sell and rotate) or `--keep SYM` (keep it Dethroned and appoint a Regent). Shares received in a spin-off are listed here too: `--approve-sell SYM` sells them, `--keep SYM` keeps them with no new money.
 6. **Dethroned holdings and Court Picks**, when you have any.
-7. **Alerts:** overweight positions (flagged, never trimmed) and data flags.
+7. **Alerts:** stocks paying out 90% or more of free cash flow (except in Energy, the score drops 5 points and new buys pause until it recovers; nothing is sold), overweight positions (flagged, never trimmed) and data flags.
 8. **Performance:** return vs. SPY and NOBL, including dividends (Alpaca: equity minus the parked $5,000 reserve, plus covered dividends).
 
 ## Approving the orders

@@ -47,11 +47,13 @@ The full rule set is in [docs/METHODOLOGY.md](docs/METHODOLOGY.md).
 | 5-yr dividend growth | ≥10% = 2 · 5–10% = 1 · 3–5% = 0 · <3% = −1 |
 | 10-yr dividend growth | ≥8% = 3 · 4–8% = 2 · 2–4% = 0 · <2% = −1 |
 | Yield | ≥3.5% = 2 · 1.5–3.5% = 1 · <1.5% = −1 |
-| Payout (dividends ÷ FCF) | <60% = 1 · 60–89% = 0 · ≥90% or negative FCF = −2 |
+| Payout (dividends ÷ FCF) | <60% = 1 · 60–89% = 0 · ≥90% or negative FCF = −5 (Energy: −2) |
 
 **US companies that sell worldwide.** The universe is US-listed companies, but a business that sells only in the US is concentrated in a single market, so US-only revenue costs a point and broad international sales earn up to two. The share comes from the geographic revenue table tagged in each company's latest 10-K (or geographic business segments, such as Aflac Japan). A company with no geographic disclosure is treated as US-only and flagged.
 
 **Yield rule.** A yield under 1.5% takes too long to compound into meaningful income, so such a company can only be selected if its 10-year dividend growth is 10% or more (the −1 yield point still applies).
+
+**Payout rule.** Dividends that take 90% or more of free cash flow aren't well covered. That costs a company 5 points, so it ranks lower and rarely makes the portfolio, and a holding that reaches that level gets no new money until it recovers: buying the dip on an uncovered dividend is a bet. It is never sold for this reason. Energy loses only 2 points and is still bought, because its cash flow swings with commodity prices.
 
 ### Monthly rules
 
@@ -152,7 +154,7 @@ The bot is built to run once a month, on the first trading day at about 10:30 ET
 
 - AbbVie is added manually (its streak counts Abbott's history before the 2013 spin-off).
 - XOM and CVX always take the high-payout penalty; the "best name in every sector" rule still keeps Energy represented.
-- Payout uses free cash flow for every sector, so capital-heavy utilities often score −2.
+- Payout uses free cash flow for every sector, so capital-heavy utilities often take the 5-point high-payout penalty.
 
 ## Disclaimer
 
